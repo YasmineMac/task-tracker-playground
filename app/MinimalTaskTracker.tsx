@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { COURSES } from "./courses";
-import { demoTasks } from "./demoData";
+import { demoTasks, demoTimeLogs } from "./demoData";
 
 type Priority = "low" | "normal" | "high";
 type Status = "to_do" | "in_progress" | "urgent" | "frozen" | "completed";
@@ -41,10 +41,10 @@ type TaskLoadResult =
   | { ok: true; tasks: Task[] }
   | { ok: false; tasks: Task[] };
 
+const TASKS_STORAGE_KEY = "yasmine_demo_tasks_v1";
 const TIME_LOGS_STORAGE_KEY = "yasmine_time_logs_v1";
 const BACKUP_KEY_PREFIX = "yasmine_backup_";
 const ACTIVE_TAB_STORAGE_KEY = "yasmine_active_tab";
-const SYNC_CODE = "YAS-TEST-001";
 
 type ViewMode = "board" | "list" | "logger";
 type LoggerRangeView = "week" | "month";
@@ -67,162 +67,43 @@ function uid() {
   return Math.random().toString(16).slice(2) + Date.now().toString(16);
 }
 
-function taskFromSupabaseRow(t: Record<string, unknown>) {
-  return normalizeTask({
-    id: t.id,
-    title: t.title,
-    courseId: t.course_id,
-    status: t.status,
-    priority: t.priority,
-    due: t.due,
-    notes: t.notes,
-    durationHrs: t.duration_hrs,
-    difficulty: t.difficulty,
-    createdAt:
-      typeof t.created_at === "string" || typeof t.created_at === "number"
-        ? new Date(t.created_at).getTime()
-        : Date.now(),
-  });
-}
-
-async function loadTasks(syncCode: string): Promise<TaskLoadResult> {
-  if (!supabase) {
-    console.warn("Failed to load tasks: Supabase env vars are missing");
-    return { ok: false, tasks: [] };
+async function loadTasks(): Promise<TaskLoadResult> {
+  if (typeof window === "undefined") {
+    return { ok: true, tasks: demoTasks.map((task) => normalizeTask(task)) };
   }
 
-  const { data, error } = await supabase
-    .from("tasks")
-    .select("*")
-    .eq("sync_code", syncCode)
-    .order("created_at", { ascending: false });
-
-  if (error) {
-    console.warn("Failed to load tasks from Supabase:", error);
-    return { ok: false, tasks: [] };
+  const savedTasks = localStorage.getItem(TASKS_STORAGE_KEY);
+  if (!savedTasks) {
+    return { ok: true, tasks: demoTasks.map((task) => normalizeTask(task)) };
   }
 
-  const tasks = (data || []).map((t: Record<string, unknown>) => taskFromSupabaseRow(t));
+  try {
+    const parsed = JSON.parse(savedTasks);
+    if (!Array.isArray(parsed)) {
+      throw new Error("Saved demo task data is not an array.");
+    }
 
-  if (tasks.length === 0) {
-    console.warn("Supabase load returned 0 tasks. Automatic destructive sync is disabled for this session.");
+    return { ok: true, tasks: parsed.map((task) => normalizeTask(task)) };
+  } catch (error) {
+    console.warn("Task load failed. Falling back to demo tasks:", error);
+    return { ok: false, tasks: demoTasks.map((task) => normalizeTask(task)) };
   }
-
-  return { ok: true, tasks };
-}
-
-async function createSupabaseBackup(syncCode: string, snapshot: BackupSnapshot) {
-  if (!supabase) {
-    console.warn("Skipping Supabase backup: Supabase env vars are missing");
-    return false;
-  }
-
-  const { error } = await supabase.from("task_backups").insert({
-    sync_code: syncCode,
-    backup_json: snapshot,
-  });
-
-  if (error) {
-    console.warn("Supabase backup insert failed. Destructive task write was cancelled:", error);
-    return false;
-  }
-
-  return true;
 }
 
 async function saveTasks(
   tasks: Task[],
   options: {
-    syncCode: string;
     timeLogs: TimeLog[];
-    allowEmptyOverwrite?: boolean;
-    allowDeleteAll?: boolean;
     onLocalBackup?: () => void;
   }
 ) {
-  if (!supabase) {
-    console.warn("Skipped task save: Supabase env vars are missing");
+  if (typeof window === "undefined") {
     return false;
   }
 
-  if (tasks.length === 0 && !options.allowEmptyOverwrite) {
-    console.warn("Skipped task save because tasks array is empty. Existing Supabase tasks were not touched.");
-    return false;
-  }
-
-  if (!options.allowDeleteAll) {
-    console.warn("Skipped delete-all task sync because the last Supabase load was empty or untrusted.");
-    return false;
-  }
-
-  const { data: existingData, error: backupReadError } = await supabase
-    .from("tasks")
-    .select("*")
-    .eq("sync_code", options.syncCode);
-
-  if (backupReadError) {
-    console.warn("Failed to read current Supabase tasks for backup. Destructive task write was cancelled:", backupReadError);
-    return false;
-  }
-
-  const remoteTasks = (existingData || []).map((row: Record<string, unknown>) => taskFromSupabaseRow(row));
-  createLocalBackup(remoteTasks.length ? remoteTasks : tasks, options.timeLogs);
+  localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(tasks));
+  createLocalBackup(tasks, options.timeLogs);
   options.onLocalBackup?.();
-
-  const snapshot: BackupSnapshot = {
-    createdAt: new Date().toISOString(),
-    tasks: remoteTasks.length ? remoteTasks : tasks,
-    timeLogs: options.timeLogs,
-  };
-
-  const backupOk = await createSupabaseBackup(options.syncCode, snapshot);
-  if (!backupOk) return false;
-
-  const { error: deleteError } = await supabase
-    .from("tasks")
-    .delete()
-    .eq("sync_code", options.syncCode);
-
-  if (deleteError) {
-    console.warn(
-      "Error deleting old tasks:",
-      deleteError.message,
-      deleteError.details,
-      deleteError.hint
-    );
-    return false;
-  }
-
-  const tasksToInsert = tasks.map((t) => ({
-    sync_code: options.syncCode,
-    title: t.title,
-    course_id: t.courseId,
-    status: t.status,
-    priority: t.priority,
-    due: t.due ?? null,
-    notes: t.notes ?? null,
-    duration_hrs: t.durationHrs ?? null,
-    difficulty: t.difficulty ?? null,
-  }));
-
-  if (tasksToInsert.length === 0) {
-    console.warn("Skipped insert because task list is empty after explicit delete-all operation.");
-    return true;
-  }
-
-  const { error: insertError } = await supabase
-    .from("tasks")
-    .insert(tasksToInsert);
-
-  if (insertError) {
-    console.warn(
-      "Error saving tasks:",
-      insertError.message,
-      insertError.details,
-      insertError.hint
-    );
-    return false;
-  }
 
   return true;
 }
@@ -736,10 +617,7 @@ export default function MinimalTaskTracker() {
   const [hasMounted, setHasMounted] = useState(false);
   const [timeLogsLoaded, setTimeLogsLoaded] = useState(false);
   const [tasksLoaded, setTasksLoaded] = useState(false);
-  const hasLoadedFromSupabase = useRef(false);
-  const remoteLoadTrustedForDeleteRef = useRef(false);
-  const allowNextEmptySaveRef = useRef(false);
-  const allowNextDestructiveSaveRef = useRef(false);
+  const hasLoadedDemoTasks = useRef(false);
   const skipNextTaskSaveRef = useRef(false);
   const timeLogsRef = useRef(timeLogs);
   const [mode, setMode] = useState<ViewMode>("board");
@@ -830,6 +708,10 @@ useEffect(() => {
       } catch (error) {
         console.error("Error loading time logs:", error);
       }
+    } else {
+      const restoredLogs = normalizeTimeLogs(demoTimeLogs);
+      timeLogsRef.current = restoredLogs;
+      setTimeLogs(restoredLogs);
     }
     setTimeLogsLoaded(true);
   });
@@ -842,21 +724,19 @@ useEffect(() => {
 
 useEffect(() => {
   async function fetchTasks() {
-    const loaded = await loadTasks(SYNC_CODE);
+    const loaded = await loadTasks();
     if (!loaded.ok) {
-      console.warn("Task load failed. Supabase save is disabled until a successful load.");
+      console.warn("Task load failed. Demo tasks were restored instead.");
+      skipNextTaskSaveRef.current = true;
+      setTasks(loaded.tasks);
+      hasLoadedDemoTasks.current = true;
       setTasksLoaded(true);
       return;
     }
 
-    remoteLoadTrustedForDeleteRef.current = loaded.tasks.length > 0;
-    if (loaded.tasks.length === 0) {
-      console.warn("Remote task load returned empty. Delete-all sync remains disabled for this session.");
-    }
-
     skipNextTaskSaveRef.current = true;
     setTasks(loaded.tasks);
-    hasLoadedFromSupabase.current = true;
+    hasLoadedDemoTasks.current = true;
     setTasksLoaded(true);
   }
 
@@ -868,22 +748,14 @@ function refreshBackupStatus() {
 }
 
 useEffect(() => {
-  if (!hasLoadedFromSupabase.current) return;
+  if (!hasLoadedDemoTasks.current) return;
   if (skipNextTaskSaveRef.current) {
     skipNextTaskSaveRef.current = false;
     return;
   }
 
-  const allowEmptyOverwrite = allowNextEmptySaveRef.current;
-  const allowDestructiveSave = allowNextDestructiveSaveRef.current;
-  allowNextEmptySaveRef.current = false;
-  allowNextDestructiveSaveRef.current = false;
-
   saveTasks(tasks, {
-    syncCode: SYNC_CODE,
     timeLogs: timeLogsRef.current,
-    allowEmptyOverwrite,
-    allowDeleteAll: remoteLoadTrustedForDeleteRef.current || allowEmptyOverwrite || allowDestructiveSave,
     onLocalBackup: refreshBackupStatus,
   });
 }, [tasks]);
@@ -1093,7 +965,7 @@ useEffect(() => {
     return tasks.slice().sort((a, b) => a.title.localeCompare(b.title));
   }, [tasks]);
 
-  function highestScorer(startISO: string, endISO: string) {
+  const highestScorer = useCallback((startISO: string, endISO: string) => {
     const totals = new Map<string, number>();
     for (const log of timeLogs) {
       if (log.date < startISO || log.date > endISO) continue;
@@ -1110,7 +982,7 @@ useEffect(() => {
       name: taskNameById[top.taskId] ?? (tasksLoaded ? "Archived task" : "Loading task…"),
       hours: top.hours,
     };
-  }
+  }, [taskNameById, tasksLoaded, timeLogs]);
 
   const logsByTaskDate = useMemo(() => {
     const map: Record<string, TimeLog> = {};
@@ -1152,7 +1024,7 @@ useEffect(() => {
       highestWeek: highestScorer(startOfWeek, clientToday),
       highestMonth: highestScorer(startOfMonth, clientToday),
     };
-  }, [clientToday, taskNameById, tasksLoaded, timeLogs]);
+  }, [clientToday, highestScorer, timeLogs]);
 
   const recentLogs = useMemo(() => {
     return timeLogs
@@ -1211,8 +1083,6 @@ useEffect(() => {
   function deleteTask(id: string) {
     createLocalBackup(tasks, timeLogsRef.current);
     refreshBackupStatus();
-    allowNextDestructiveSaveRef.current = true;
-    allowNextEmptySaveRef.current = true;
     setTasks((prev) => prev.filter((t) => t.id !== id));
     setTimeLogs((prev) => prev.filter((log) => log.taskId !== id));
   }
@@ -1356,9 +1226,6 @@ useEffect(() => {
     setTimeLogs(nextTimeLogs);
     localStorage.setItem(TIME_LOGS_STORAGE_KEY, JSON.stringify(nextTimeLogs));
 
-    allowNextEmptySaveRef.current = true;
-    allowNextDestructiveSaveRef.current = true;
-    remoteLoadTrustedForDeleteRef.current = true;
     setTasks(nextTasks);
   }
 
@@ -1368,7 +1235,7 @@ useEffect(() => {
         {/* Header */}
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="space-y-1">
-            <div className="text-sm text-slate-500">Yasmine's Tracker</div>
+            <div className="text-sm text-slate-500">Yasmine&apos;s Tracker</div>
             <h1 className="text-2xl font-semibold tracking-tight">Tasks</h1>
           </div>
 
