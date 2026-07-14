@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { COURSES } from "./courses";
-import { supabase } from "@/lib/supabase";
+import { demoTasks } from "./demoData";
 
 type Priority = "low" | "normal" | "high";
 type Status = "to_do" | "in_progress" | "urgent" | "frozen" | "completed";
@@ -25,6 +25,8 @@ type TimeLog = {
   id: string;
   taskId: string;
   date: string;
+  startTime?: string;
+  endTime?: string;
   hours: number;
   note: string;
 };
@@ -45,6 +47,7 @@ const ACTIVE_TAB_STORAGE_KEY = "yasmine_active_tab";
 const SYNC_CODE = "YAS-TEST-001";
 
 type ViewMode = "board" | "list" | "logger";
+type LoggerRangeView = "week" | "month";
 
 const STATUSES: { id: Status; label: string }[] = [
   { id: "to_do", label: "To do" },
@@ -333,6 +336,12 @@ function todayISO() {
   return d.toISOString().slice(0, 10);
 }
 
+function isValidISODate(iso: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const d = new Date(iso + "T00:00:00");
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === iso;
+}
+
 function addDaysISO(iso: string, offset: number) {
   const d = new Date(iso + "T00:00:00");
   d.setDate(d.getDate() + offset);
@@ -366,6 +375,38 @@ function heatmapCellClass(hours: number) {
   if (hours < 2) return "border border-transparent bg-violet-100";
   if (hours < 3) return "border border-transparent bg-violet-300";
   return "border border-transparent bg-violet-500";
+}
+
+function heatmapFillClass(hours: number) {
+  if (hours < 1) return "bg-violet-100 text-violet-700";
+  if (hours < 2) return "bg-violet-200 text-violet-800";
+  if (hours < 3) return "bg-violet-300 text-violet-900";
+  return "bg-violet-500 text-white";
+}
+
+function timeToMinutes(time: string) {
+  const match = /^(\d{2}):(\d{2})$/.exec(time);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
+
+function durationHoursFromTimes(startTime: string, endTime: string) {
+  const start = timeToMinutes(startTime);
+  const end = timeToMinutes(endTime);
+  if (start === null || end === null || end <= start) return null;
+  return (end - start) / 60;
+}
+
+function formatDuration(hours: number) {
+  const totalMinutes = Math.round(hours * 60);
+  const h = Math.floor(totalMinutes / 60);
+  const m = totalMinutes % 60;
+  if (h && m) return `${h}h ${m}m`;
+  if (h) return `${h}h`;
+  return `${m}m`;
 }
 
 function weekStartISO(iso: string) {
@@ -441,6 +482,8 @@ function normalizeTimeLogs(value: unknown): TimeLog[] {
     const raw = item as Partial<TimeLog>;
     const taskId = String(raw.taskId ?? "");
     const date = typeof raw.date === "string" ? raw.date : "";
+    const startTime = typeof raw.startTime === "string" ? raw.startTime : undefined;
+    const endTime = typeof raw.endTime === "string" ? raw.endTime : undefined;
     const hours = Number(raw.hours ?? 0);
     if (!taskId || taskId.startsWith("logger-") || !date || !Number.isFinite(hours) || hours <= 0) {
       continue;
@@ -453,12 +496,16 @@ function normalizeTimeLogs(value: unknown): TimeLog[] {
         ...existing,
         hours: existing.hours + hours,
         note: [existing.note, raw.note].filter(Boolean).join(" / "),
+        startTime: existing.startTime ?? startTime,
+        endTime: existing.endTime ?? endTime,
       });
     } else {
       byTaskDate.set(key, {
         id: String(raw.id ?? uid()),
         taskId,
         date,
+        startTime,
+        endTime,
         hours,
         note: typeof raw.note === "string" ? raw.note : "",
       });
@@ -736,9 +783,11 @@ useEffect(() => {
   const [editingLogId, setEditingLogId] = useState<string | null>(null);
   const [logTaskId, setLogTaskId] = useState<string>("");
   const [logDate, setLogDate] = useState<string>("");
-  const [logHours, setLogHours] = useState<string>("");
+  const [logStartTime, setLogStartTime] = useState<string>("");
+  const [logEndTime, setLogEndTime] = useState<string>("");
   const [logNote, setLogNote] = useState<string>("");
   const [loggerTaskFilter, setLoggerTaskFilter] = useState<string>("all");
+  const [loggerRangeView, setLoggerRangeView] = useState<LoggerRangeView>("month");
   const [timelineEnd, setTimelineEnd] = useState<string>("");
   const [clientToday, setClientToday] = useState<string>("");
 
@@ -1005,14 +1054,23 @@ useEffect(() => {
   }, [filtered, scoreShowCompleted, weights]);
 
   const loggerDays = useMemo(() => {
-    if (!timelineEnd) return [];
-    const center = timelineEnd;
-    return Array.from({ length: 42 }, (_, i) => addDaysISO(center, i - 21));
-  }, [timelineEnd]);
+    const center = isValidISODate(timelineEnd) ? timelineEnd : todayISO();
+    const dayCount = loggerRangeView === "week" ? 7 : 31;
+    const startOffset = -Math.floor(dayCount / 2);
+
+    return Array.from({ length: dayCount }, (_, i) => addDaysISO(center, startOffset + i));
+  }, [loggerRangeView, timelineEnd]);
+
+  const calculatedLogHours = useMemo(() => {
+    return durationHoursFromTimes(logStartTime, logEndTime);
+  }, [logEndTime, logStartTime]);
 
   const loggerTasks = useMemo(() => {
+    const taskIdsWithLogs = new Set(timeLogs.map((log) => log.taskId));
+
     return filtered
       .filter((task) => loggerTaskFilter === "all" || task.id === loggerTaskFilter)
+      .filter((task) => taskIdsWithLogs.has(task.id))
       .slice()
       .sort((a, b) => {
         const aHours = timeLogs
@@ -1180,14 +1238,27 @@ useEffect(() => {
     setEditingLogId(existing?.id ?? null);
     setLogTaskId(existing?.taskId ?? selectedTaskId);
     setLogDate(existing?.date ?? date);
-    setLogHours(existing ? String(existing.hours) : "");
+    setLogStartTime(existing?.startTime ?? "");
+    setLogEndTime(existing?.endTime ?? "");
     setLogNote(existing?.note ?? "");
     setLogOpen(true);
   }
 
+  function moveLoggerRange(direction: -1 | 1) {
+    setTimelineEnd((date) => {
+      const anchor = isValidISODate(date)
+        ? date
+        : isValidISODate(clientToday)
+          ? clientToday
+          : todayISO();
+      const dayCount = loggerRangeView === "week" ? 7 : 31;
+      return addDaysISO(anchor, direction * dayCount);
+    });
+  }
+
   function submitTimeLog() {
-    const hours = Number(logHours);
-    if (!logTaskId || !Number.isFinite(hours) || hours <= 0) return;
+    const hours = calculatedLogHours;
+    if (!logTaskId || hours === null || hours <= 0) return;
 
     const date = logDate || clientToday || todayISO();
     const existing = timeLogs.find(
@@ -1206,6 +1277,8 @@ useEffect(() => {
         id: existing?.id ?? uid(),
         taskId: logTaskId,
         date,
+        startTime: logStartTime,
+        endTime: logEndTime,
         hours,
         note: logNote.trim(),
       };
@@ -1460,11 +1533,31 @@ useEffect(() => {
                   </select>
 
                   <div className="inline-flex rounded-full border border-slate-200 bg-white p-1">
+                    {[
+                      { id: "week", label: "Week" },
+                      { id: "month", label: "Month" },
+                    ].map((option) => (
+                      <button
+                        key={option.id}
+                        type="button"
+                        onClick={() => setLoggerRangeView(option.id as LoggerRangeView)}
+                        className={`rounded-full px-3 py-1.5 text-sm ${
+                          loggerRangeView === option.id
+                            ? "bg-slate-900 text-white"
+                            : "text-slate-600 hover:bg-slate-50"
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="inline-flex rounded-full border border-slate-200 bg-white p-1">
                     <button
                       type="button"
-                      onClick={() => setTimelineEnd((date) => addDaysISO(date, -7))}
+                      onClick={() => moveLoggerRange(-1)}
                       className="rounded-full px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-                      aria-label="Previous week"
+                      aria-label="Previous range"
                     >
                       ←
                     </button>
@@ -1481,9 +1574,9 @@ useEffect(() => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setTimelineEnd((date) => addDaysISO(date, 7))}
+                      onClick={() => moveLoggerRange(1)}
                       className="rounded-full px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-50"
-                      aria-label="Next week"
+                      aria-label="Next range"
                     >
                       →
                     </button>
@@ -1499,23 +1592,32 @@ useEffect(() => {
                 </div>
               </div>
 
-              <div className="overflow-x-auto px-4 py-4">
-                <div className="min-w-[940px]">
+              <div className="overflow-x-auto scroll-smooth px-4 py-4 pb-5">
+                <div className="min-w-max">
                   <div className="grid grid-cols-[190px_1fr] gap-3">
                     <div className="pt-8 text-xs font-medium text-slate-500">Task / project</div>
                     <div
                       className="grid gap-1"
-                      style={{ gridTemplateColumns: `repeat(${loggerDays.length}, 16px)` }}
+                      style={{
+                        gridTemplateColumns: `repeat(${loggerDays.length}, ${
+                          loggerRangeView === "week" ? "112px" : "16px"
+                        })`,
+                      }}
                     >
                       {loggerDays.map((day, index) => (
-                        <div key={day} className="h-11 text-center text-[10px] leading-tight text-slate-400">
-                          <div className="h-3 text-left font-semibold tracking-wide text-slate-300">
+                        <div
+                          key={day}
+                          className={`rounded-lg text-center text-[10px] leading-tight text-slate-400 ${
+                            loggerRangeView === "week" ? "h-12 bg-slate-50/70 px-2 py-1" : "h-11"
+                          }`}
+                        >
+                          <div className="h-3 text-left font-semibold tracking-wide text-slate-400">
                             {index === 0 || day.slice(5, 7) !== loggerDays[index - 1]?.slice(5, 7)
                               ? formatMonthLabel(day)
                               : ""}
                           </div>
-                          <div className="mt-1 font-medium text-slate-300">{weekdayLetter(day)}</div>
-                          <div className="mt-0.5 tabular-nums">{dateNumber(day)}</div>
+                          <div className="mt-1 font-medium text-slate-400">{weekdayLetter(day)}</div>
+                          <div className="mt-0.5 tabular-nums text-slate-500">{dateNumber(day)}</div>
                         </div>
                       ))}
                     </div>
@@ -1541,7 +1643,11 @@ useEffect(() => {
 
                         <div
                           className="grid items-center gap-1"
-                          style={{ gridTemplateColumns: `repeat(${loggerDays.length}, 16px)` }}
+                          style={{
+                            gridTemplateColumns: `repeat(${loggerDays.length}, ${
+                              loggerRangeView === "week" ? "112px" : "16px"
+                            })`,
+                          }}
                         >
                           {loggerDays.map((day) => {
                             const log = logsByTaskDate[`${task.id}:${day}`];
@@ -1549,6 +1655,14 @@ useEffect(() => {
                             const tooltip = `${task.title} • ${day} • ${hours.toFixed(2)}h${
                               log?.note ? ` • ${log.note}` : ""
                             }`;
+                            const startMinutes = log?.startTime ? timeToMinutes(log.startTime) : null;
+                            const endMinutes = log?.endTime ? timeToMinutes(log.endTime) : null;
+                            const pillLeft =
+                              startMinutes !== null ? `${(startMinutes / 1440) * 100}%` : "0%";
+                            const pillWidth =
+                              startMinutes !== null && endMinutes !== null && endMinutes > startMinutes
+                                ? `${Math.max(18, ((endMinutes - startMinutes) / 1440) * 100)}%`
+                                : `${Math.min(100, Math.max(30, (hours / 4) * 100))}%`;
                             return (
                               <button
                                 type="button"
@@ -1556,8 +1670,21 @@ useEffect(() => {
                                 title={tooltip}
                                 aria-label={tooltip}
                                 onClick={() => openLogTime(task.id, day, log)}
-                                className={`h-4 w-4 rounded-[4px] transition-colors duration-300 hover:ring-2 hover:ring-violet-200 hover:ring-offset-1 ${heatmapCellClass(hours)}`}
-                              />
+                                className={
+                                  loggerRangeView === "week"
+                                    ? "flex h-12 w-28 items-center rounded-xl border border-slate-200/80 bg-white px-2 transition-colors duration-300 hover:border-violet-200 hover:bg-violet-50/40"
+                                    : `h-4 w-4 rounded-[4px] transition-colors duration-300 hover:ring-2 hover:ring-violet-200 hover:ring-offset-1 ${heatmapCellClass(hours)}`
+                                }
+                              >
+                                {loggerRangeView === "week" && hours > 0 ? (
+                                  <span
+                                    className={`flex h-6 items-center rounded-full px-2 text-[11px] font-medium tabular-nums ${heatmapFillClass(hours)}`}
+                                    style={{ marginLeft: pillLeft, width: pillWidth }}
+                                  >
+                                    {hours.toFixed(1)}h
+                                  </span>
+                                ) : null}
+                              </button>
                             );
                           })}
                         </div>
@@ -1636,7 +1763,9 @@ useEffect(() => {
                   <tr>
                     <th className="px-3 py-2 text-left font-medium">Task</th>
                     <th className="px-3 py-2 text-left font-medium">Date</th>
-                    <th className="px-3 py-2 text-left font-medium">Duration logged</th>
+                    <th className="px-3 py-2 text-left font-medium">Start</th>
+                    <th className="px-3 py-2 text-left font-medium">End</th>
+                    <th className="px-3 py-2 text-left font-medium">Duration</th>
                     <th className="px-3 py-2 text-left font-medium">Note</th>
                     <th className="px-3 py-2 text-right font-medium">Actions</th>
                   </tr>
@@ -1649,7 +1778,9 @@ useEffect(() => {
                           {logTaskTitle(log.taskId)}
                         </td>
                         <td className="px-3 py-2 tabular-nums text-slate-600">{log.date}</td>
-                        <td className="px-3 py-2 tabular-nums text-slate-600">{log.hours}h</td>
+                        <td className="px-3 py-2 tabular-nums text-slate-600">{log.startTime || "—"}</td>
+                        <td className="px-3 py-2 tabular-nums text-slate-600">{log.endTime || "—"}</td>
+                        <td className="px-3 py-2 tabular-nums text-slate-600">{formatDuration(log.hours)}</td>
                         <td className="max-w-[420px] truncate px-3 py-2 text-slate-500">
                           {log.note || "—"}
                         </td>
@@ -1675,7 +1806,7 @@ useEffect(() => {
                     ))
                   ) : (
                     <tr className="border-t border-slate-100">
-                      <td colSpan={5} className="px-3 py-6 text-center text-sm text-slate-400">
+                      <td colSpan={7} className="px-3 py-6 text-center text-sm text-slate-400">
                         No time logged yet.
                       </td>
                     </tr>
@@ -2198,12 +2329,11 @@ useEffect(() => {
               />
             </Field>
 
-            <Field label="Hours">
+            <Field label="Start time">
               <input
-                inputMode="decimal"
-                placeholder="e.g. 1.5"
-                value={logHours}
-                onChange={(e) => setLogHours(e.target.value)}
+                type="time"
+                value={logStartTime}
+                onChange={(e) => setLogStartTime(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-slate-200"
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -2212,6 +2342,29 @@ useEffect(() => {
                   }
                 }}
               />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="End time">
+              <input
+                type="time"
+                value={logEndTime}
+                onChange={(e) => setLogEndTime(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-slate-200"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    submitTimeLog();
+                  }
+                }}
+              />
+            </Field>
+
+            <Field label="Calculated duration">
+              <div className="flex h-10 items-center rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm tabular-nums text-slate-600">
+                {calculatedLogHours ? formatDuration(calculatedLogHours) : "—"}
+              </div>
             </Field>
           </div>
 
@@ -2249,7 +2402,7 @@ useEffect(() => {
               <button
                 className="rounded-full bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
                 onClick={submitTimeLog}
-                disabled={!logTaskId}
+                disabled={!logTaskId || !calculatedLogHours}
               >
                 {editingLogId ? "Save" : "Log time"}
               </button>
